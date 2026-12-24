@@ -1,0 +1,174 @@
+name: Publish
+
+# Writes the update manifest after a release is PUBLISHED. Drafts never reach
+# this workflow: `release: published` only fires once a draft is published, and
+# the Release workflow dispatches this one only when it publishes directly.
+#
+# Creates the `manifest` branch if it is missing (as an orphan branch, so it
+# carries the manifest and nothing else) and writes:
+#   update.json    version / versionCode / zipUrl / changelog
+#   CHANGELOG.md   the release body, newest entry first
+#
+# Nothing is rebuilt here and no source file is touched.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        description: "Release tag to write the manifest for (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  manifest:
+    name: Update update.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+    steps:
+      - name: Set up
+        run: |
+          echo "WORK=${RUNNER_TEMP}/ak3" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/ak3"
+
+      - name: Read the release
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::No tag. Pass one, or run this from a published release."
+            exit 1
+          fi
+
+          gh release view "$TAG" --repo "$REPO" \
+            --json tagName,body,assets,isDraft,isPrerelease > "$WORK/release.json"
+
+          if [ "$(jq -r '.isDraft' "$WORK/release.json")" = "true" ]; then
+            echo "::error::$TAG is still a draft. Publish it first — the manifest must never point at a draft."
+            exit 1
+          fi
+
+          VERSION=${TAG#v}
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag '$TAG' is not vX.Y.Z, so it cannot be published to the manifest."
+            exit 1
+          fi
+
+          # The versionCode lives in the asset name: AK3-Sync-v<version>-<code>.zip
+          ASSET=$(jq -r '.assets[].name' "$WORK/release.json" \
+            | grep -E '^AK3-Sync-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.zip$' | head -n1)
+          if [ -z "$ASSET" ]; then
+            echo "::error::$TAG has no AK3-Sync-v*-*.zip asset, so there is no versionCode to publish."
+            exit 1
+          fi
+          CODE=$(printf '%s' "$ASSET" | sed -nE 's/^.*-([0-9]+)\.zip$/\1/p')
+
+          # /releases/latest skips pre-releases, so pin the tag for those.
+          if [ "$(jq -r '.isPrerelease' "$WORK/release.json")" = "true" ]; then
+            ZIP_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
+          else
+            ZIP_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+          fi
+
+          # The changelog is the release body, as written on the release page.
+          jq -r '.body // ""' "$WORK/release.json" > "$WORK/body.md"
+
+          {
+            echo "VERSION=$VERSION"
+            echo "CODE=$CODE"
+            echo "ASSET=$ASSET"
+            echo "ZIP_URL=$ZIP_URL"
+            echo "CHANGELOG_URL=https://raw.githubusercontent.com/${REPO}/manifest/CHANGELOG.md"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "### Manifest input"
+            echo "- tag \`$TAG\` → version \`$VERSION\`, versionCode \`$CODE\`"
+            echo "- asset \`$ASSET\`"
+            echo "- body: $(wc -c < "$WORK/body.md") bytes from the release"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the manifest branch
+        run: |
+          set -euo pipefail
+
+          gh auth setup-git
+          rm -rf "$WORK/manifest"
+          git clone -q "https://github.com/${REPO}.git" "$WORK/manifest"
+          cd "$WORK/manifest"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin manifest >/dev/null 2>&1; then
+            git fetch -q origin manifest
+            git checkout -q -B manifest FETCH_HEAD
+            echo "Updating the existing manifest branch."
+          else
+            git checkout -q --orphan manifest
+            git rm -rqf . >/dev/null 2>&1 || true
+            echo "Created an orphan manifest branch."
+          fi
+
+          # jq builds the JSON, so no URL or version can break it.
+          jq -n --arg v "$VERSION" --argjson c "$CODE" \
+                --arg z "$ZIP_URL" --arg cl "$CHANGELOG_URL" \
+                '{version: $v, versionCode: $c, zipUrl: $z, changelog: $cl}' > update.json
+
+          # Changelog: this release's body on top, earlier entries kept. Re-running
+          # for a tag that is already recorded refreshes it instead of duplicating.
+          if [ -f CHANGELOG.md ] && grep -q "^## ${TAG} " CHANGELOG.md; then
+            echo "Entry for ${TAG} already present — replacing it."
+            awk -v t="## ${TAG} " '
+              index($0, t) == 1 { skip = 1; next }
+              skip && /^## / { skip = 0 }
+              !skip
+            ' CHANGELOG.md > "$WORK/raw-rest.md"
+          elif [ -f CHANGELOG.md ]; then
+            cp CHANGELOG.md "$WORK/raw-rest.md"
+          else
+            : > "$WORK/raw-rest.md"
+          fi
+
+          # Strip the old title and any leading blank lines, so the title below
+          # is written exactly once no matter which path was taken.
+          sed '1{/^# AK3-Sync changelog$/d}' "$WORK/raw-rest.md" | sed '/./,$!d' > "$WORK/rest.md"
+
+          {
+            echo "## ${TAG} — $(date -u +%Y-%m-%d)"
+            echo
+            if [ -s "$WORK/body.md" ]; then
+              cat -s "$WORK/body.md"
+            else
+              echo "_No release notes were written for this release._"
+            fi
+            echo
+            if [ -s "$WORK/rest.md" ]; then cat -s "$WORK/rest.md"; fi
+          } > "$WORK/entry.md"
+
+          { echo "# AK3-Sync changelog"; echo; cat -s "$WORK/entry.md"; } > CHANGELOG.md
+
+          git add update.json CHANGELOG.md
+          if git diff --cached --quiet; then
+            echo "Manifest already up to date."
+          else
+            git commit -qm "manifest: ${TAG} (${CODE}) [skip ci]"
+            git push -q origin manifest
+          fi
+
+          echo "--- update.json ---"; cat update.json
+          {
+            echo "### Manifest written"
+            echo "- branch \`manifest\`"
+            echo "- \`update.json\` → \`$TAG\` (versionCode $CODE)"
+            echo "- zipUrl \`$ZIP_URL\`"
+          } >> "$GITHUB_STEP_SUMMARY"

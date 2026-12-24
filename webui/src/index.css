@@ -1,0 +1,164 @@
+/* Self-hosted, inlined faces - see tools/fetch-fonts.mjs. */
+@import "./fonts.css";
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-canvas: var(--ak-canvas);
+  --color-surface: var(--ak-surface);
+  --color-surface-raised: var(--ak-surface-raised);
+  --color-surface-active: var(--ak-surface-active);
+  --color-line: var(--ak-line);
+  --color-line-strong: var(--ak-line-strong);
+  --color-ink: var(--ak-ink);
+  --color-ink-2: var(--ak-ink-2);
+  --color-ink-3: var(--ak-ink-3);
+  --color-accent: var(--ak-accent);
+  --color-accent-soft: var(--ak-accent-soft);
+}
+
+:root {
+  --ak-canvas: #0b0d11;
+  --ak-surface: #12161d;
+  --ak-surface-raised: #181d27;
+  --ak-surface-active: #202735;
+  --ak-line: rgba(255, 255, 255, 0.075);
+  --ak-line-strong: rgba(255, 255, 255, 0.14);
+  --ak-ink: #eef2f6;
+  --ak-ink-2: #9ba5b4;
+  --ak-ink-3: #667185;
+  --ak-accent: #7aa2f7;
+  --ak-accent-soft: rgba(122, 162, 247, 0.15);
+}
+
+.oled {
+  --ak-canvas: #000000;
+  --ak-surface: #0a0c10;
+  --ak-surface-raised: #12151c;
+  --ak-surface-active: #1a1f2a;
+  --ak-line: rgba(255, 255, 255, 0.09);
+  --ak-line-strong: rgba(255, 255, 255, 0.16);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+/* Subtle native-feeling scrollbars hidden on touch/mobile */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.thin-scrollbar::-webkit-scrollbar {
+  width: 3px;
+}
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+/* Safe area utilities for notched mobile WebViews */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@keyframes sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0.7;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-sheet-up {
+  animation: sheet-up 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-fade-in {
+  animation: fade-in 160ms ease-out forwards;
+}
+
+.animate-toast-in {
+  animation: toast-in 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-modal-in {
+  animation: modal-in 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-page-in {
+  animation: page-in 210ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheet-up,
+  .animate-fade-in,
+  .animate-toast-in,
+  .animate-modal-in,
+  .animate-page-in {
+    animation: none;
+  }
+}

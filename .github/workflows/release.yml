@@ -1,0 +1,327 @@
+name: Release
+
+# Publishes a module zip that the Build workflow already produced.
+#
+# Nothing is rebuilt and NOTHING IS COMMITTED: this takes the chosen run's
+# artifact, renames the version inside its module.prop to the bumped semver,
+# keeps the versionCode that build gave it (commit count), creates a tag at that
+# commit and publishes the release.
+#
+# The update manifest is NOT written here — publish.yml does that, and only for a
+# published release.
+#
+# Run ID: open Actions → Build → the run you want; the ID is the number in its
+# URL (`.../actions/runs/<ID>`). Leave it empty for the latest green build on
+# the chosen branch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        type: choice
+        description: "Bump applied to the latest release tag (ignored for the first release)"
+        options: [patch, minor, major]
+        default: patch
+      branch:
+        type: string
+        description: "Branch to publish from"
+        default: main
+        required: true
+      run_id:
+        type: string
+        description: "Build run ID to publish (empty = latest successful build on the branch)"
+        default: ""
+        required: false
+      draft:
+        type: boolean
+        description: "Create the release as a draft"
+        default: true
+      prerelease:
+        type: boolean
+        description: "Mark the release as a pre-release"
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  publish:
+    name: Publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      BRANCH: ${{ inputs.branch }}
+      BUMP: ${{ inputs.bump }}
+      RUN_ID_IN: ${{ inputs.run_id }}
+
+    steps:
+      - name: Set up
+        run: |
+          echo "WORK=${RUNNER_TEMP}/ak3" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/ak3"
+
+      - name: Resolve the build run
+        id: run
+        run: |
+          set -euo pipefail
+          if [ -z "${RUN_ID_IN}" ]; then
+            RID=$(gh run list --repo "$REPO" --workflow build.yml --branch "$BRANCH" \
+                    --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            if [ -z "$RID" ]; then
+              echo "::error::No successful Build run on $BRANCH yet. Trigger Build first, or paste a run ID."
+              exit 1
+            fi
+          else
+            RID="$RUN_ID_IN"
+          fi
+          echo "id=$RID" >> "$GITHUB_OUTPUT"
+          gh run view "$RID" --repo "$REPO" \
+            --json headSha,headBranch,conclusion,url \
+            --jq '"sha=\(.headSha)\nbranch=\(.headBranch)\nconclusion=\(.conclusion)\nurl=\(.url)"' \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Check the run succeeded
+        env:
+          RUN_ID: ${{ steps.run.outputs.id }}
+          RUN_BRANCH: ${{ steps.run.outputs.branch }}
+          RUN_SHA: ${{ steps.run.outputs.sha }}
+          RUN_URL: ${{ steps.run.outputs.url }}
+          RUN_CONCLUSION: ${{ steps.run.outputs.conclusion }}
+        run: |
+          set -euo pipefail
+          echo "Run ${RUN_ID}: ${RUN_CONCLUSION}"
+          echo "Branch ${RUN_BRANCH} @ ${RUN_SHA}"
+          echo "URL    ${RUN_URL}"
+          if [ "$RUN_CONCLUSION" != "success" ]; then
+            echo "::error::Run ${RUN_ID} finished as '${RUN_CONCLUSION}'. Pick a green run."
+            exit 1
+          fi
+
+      - name: Download that run's artifact
+        id: download
+        # A missing/expired artifact is reported by the next step with a message
+        # that says what to do, instead of a bare action failure.
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          # Cross-run download of the exact run chosen above. With `archive: false`
+          # in build.yml the artifact IS the module zip, so skip-decompress keeps
+          # it as a zip: nothing is unpacked, nothing is wrapped twice.
+          path: ${{ runner.temp }}/ak3/dl
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Locate the module zip
+        env:
+          RUN_ID: ${{ steps.run.outputs.id }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/dl"
+
+          if [ "$DOWNLOAD_OUTCOME" != "success" ]; then
+            echo "::warning::actions/download-artifact could not fetch run ${RUN_ID} — falling back to gh run download."
+            gh run download "$RUN_ID" --repo "$REPO" -D "$WORK/dl" 2>/dev/null || true
+          fi
+
+          ZIP=$(find "$WORK/dl" -type f -name 'AK3-Sync-*.zip' | head -n1)
+
+          # Shape 2: `gh` unpacks an artifact into <dir>/<artifact-name>/, which for
+          # an unarchived artifact is the zip's own contents in a directory named
+          # like a zip. Rebuild the module zip from it.
+          if [ -z "$ZIP" ]; then
+            PROPDIR=$(find "$WORK/dl" -type f -name 'module.prop' -printf '%h\n' 2>/dev/null | head -n1)
+            if [ -n "$PROPDIR" ]; then
+              echo "Artifact arrived unpacked (from $PROPDIR) — rebuilding the module zip."
+              mkdir -p "$WORK/out"
+              ZIP="$WORK/out/rebuilt-module.zip"
+              ( cd "$PROPDIR" && zip -qr -9 "$ZIP" . -x '.*' )
+            fi
+          fi
+
+          # Shape 3: a zip under some other name.
+          if [ -z "$ZIP" ]; then
+            for f in $(find "$WORK/dl" -type f -size +2c | head -n 50); do
+              if [ "$(head -c 2 "$f")" = "PK" ]; then
+                echo "Artifact payload is a zip under an unexpected name: $f"
+                ZIP="$f"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$ZIP" ]; then
+            echo "::error::Run ${RUN_ID} has no downloadable module zip. Artifacts expire after 90 days (retention-days in build.yml) — pick a newer run. What was downloaded:"
+            find "$WORK/dl" -maxdepth 3 | head -40
+            exit 1
+          fi
+
+          # Shape 4: an artifact that was zipped by the action arrives zip-in-zip.
+          if ! unzip -l "$ZIP" 2>/dev/null | grep -qE 'module\.prop$'; then
+            rm -rf "$WORK/unwrap" && mkdir -p "$WORK/unwrap"
+            if unzip -q "$ZIP" -d "$WORK/unwrap" 2>/dev/null; then
+              INNER=$(find "$WORK/unwrap" -type f -name '*.zip' | head -n1)
+              if [ -n "$INNER" ]; then
+                echo "Artifact was double-zip wrapped; using $INNER"
+                ZIP="$INNER"
+              fi
+            fi
+          fi
+
+          if ! unzip -l "$ZIP" 2>/dev/null | grep -qE 'module\.prop$'; then
+            echo "::error::The artifact is not a module zip (no module.prop at the archive root)."
+            exit 1
+          fi
+          echo "Artifact: $ZIP"
+          echo "artifact=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Work out the version
+        env:
+          RUN_ID: ${{ steps.run.outputs.id }}
+          RUN_BRANCH: ${{ steps.run.outputs.branch }}
+          RUN_SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          set -euo pipefail
+          unzip -p "$artifact" module.prop > "$WORK/module.prop"
+          cat "$WORK/module.prop"
+
+          ART_VERSION=$(grep -m1 '^version=' "$WORK/module.prop" | cut -d= -f2- | tr -d '[:space:]')
+          ART_CODE=$(grep -m1 '^versionCode=' "$WORK/module.prop" | cut -d= -f2- | tr -d '[:space:]')
+          case "$ART_CODE" in ''|*[!0-9]*)
+            echo "::error::The artifact's module.prop has no usable versionCode. Was it packed by the Build workflow?"
+            exit 1 ;;
+          esac
+
+          # The base is the HIGHEST existing release tag — drafts and
+          # pre-releases included. `gh release view` reports only the last
+          # *published* release, so with draft: true (the default) the base
+          # would stay stuck and the next cut would collide on the same version.
+          LAST_TAG=""
+          LAST_CODE=0
+          gh release list --repo "$REPO" --limit 100 --json tagName \
+            --jq '.[].tagName' > "$WORK/tags.txt" 2>/dev/null || true
+          LAST_TAG=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' "$WORK/tags.txt" | sort -V | tail -n1 || true)
+          if [ -n "$LAST_TAG" ]; then
+            LAST_CODE=$(gh release view "$LAST_TAG" --repo "$REPO" --json assets \
+              --jq '.assets[].name' 2>/dev/null \
+              | sed -nE 's/^AK3-Sync-v[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)\.zip$/\1/p' | head -n1)
+            case "$LAST_CODE" in ''|*[!0-9]*) LAST_CODE=0 ;; esac
+          fi
+
+          if [ -n "$LAST_TAG" ]; then
+            PLAIN=${LAST_TAG#v}
+          else
+            PLAIN=${ART_VERSION#v}; PLAIN=${PLAIN%%-*}
+          fi
+          # Keep digits from each part, dropping any stray prefix/suffix
+          # (vv3.2.1, 1.4.2-rc1, 12abc) without eating a real digit.
+          trim() { local x="$1"; x=${x#"${x%%[0-9]*}"}; x=${x%%[!0-9]*}; printf '%s' "$x"; }
+          IFS=. read -r MA MI PA <<< "$PLAIN"
+          MA=$(trim "$MA"); MI=$(trim "$MI"); PA=$(trim "$PA")
+          MA=${MA:-0}; MI=${MI:-0}; PA=${PA:-0}
+
+          # No previous release: there is no tag to collide with and nothing to
+          # bump from, so the first release publishes the artifact's own X.Y.Z.
+          if [ -n "$LAST_TAG" ]; then
+            case "$BUMP" in
+              major) MA=$((MA + 1)); MI=0; PA=0 ;;
+              minor) MI=$((MI + 1)); PA=0 ;;
+              patch) PA=$((PA + 1)) ;;
+              *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
+            esac
+          fi
+
+          NEW_VERSION="$MA.$MI.$PA"
+          NEW_TAG="v$NEW_VERSION"
+
+          # versionCode always comes from the artifact and is NEVER recomputed:
+          # it belongs to the commit, not to the release.
+          if [ "$ART_CODE" -le "$LAST_CODE" ]; then
+            echo "::error::This build's versionCode ($ART_CODE) is not above the latest release's ($LAST_CODE, $LAST_TAG), so no device would offer it as an update. Pick a newer Build run."
+            exit 1
+          fi
+
+          {
+            echo "artifact_version=$ART_VERSION"
+            echo "artifact_code=$ART_CODE"
+            echo "last_tag=$LAST_TAG"
+            echo "last_code=$LAST_CODE"
+            echo "new_version=$NEW_VERSION"
+            echo "new_tag=$NEW_TAG"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "### Version"
+            echo "- artifact: \`$ART_VERSION\` (versionCode $ART_CODE)"
+            echo "- release:  \`$NEW_TAG\` → module.prop \`version=$NEW_VERSION\` (versionCode stays $ART_CODE — bump: **$([ -n "$LAST_TAG" ] && echo "$BUMP" || echo "none, first release")**)"
+            echo "- previous release: ${LAST_TAG:-none} (versionCode ${LAST_CODE})"
+            if [ -z "$LAST_TAG" ]; then
+              echo "- **first release** — no bump applied; publishing the artifact's own version \`${NEW_VERSION}\`."
+            fi
+            echo "- source: run ${RUN_ID} on ${RUN_BRANCH} @ ${RUN_SHA}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Repack with the release version
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK/unz" "$WORK/out"
+          mkdir -p "$WORK/unz" "$WORK/out"
+          unzip -q "$artifact" -d "$WORK/unz"
+          test -f "$WORK/unz/module.prop" || { echo "::error::module.prop is not at the zip root — the module zip is malformed."; exit 1; }
+
+          # version= is always bare X.Y.Z — the tag keeps its v, the field does not.
+          sed -i "s|^version=.*|version=${new_version}|" "$WORK/unz/module.prop"
+          ( cd "$WORK/unz" && zip -qr -9 "$WORK/out/AK3-Sync-v${new_version}-${artifact_code}.zip" . -x '.*' )
+
+          grep -E '^(version|versionCode)=' "$WORK/unz/module.prop"
+          ls -l "$WORK/out"
+
+      - name: Create the release
+        env:
+          DRAFT: ${{ inputs.draft }}
+          PRE: ${{ inputs.prerelease }}
+          RUN_SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$REPO/git/ref/tags/$new_tag" >/dev/null 2>&1; then
+            echo "::error::Tag $new_tag already exists. Pick a bump that moves the version."
+            exit 1
+          fi
+
+          # The release body is GitHub's own generated notes; the Publish workflow
+          # turns that body into the changelog in the manifest branch.
+          ARGS=(--repo "$REPO" --title "AK3-Sync ${new_tag}" --target "$RUN_SHA" --generate-notes)
+          if [ "$DRAFT" = "true" ]; then ARGS+=(--draft); fi
+          if [ "$PRE" = "true" ]; then ARGS+=(--prerelease); fi
+
+          if ! OUT=$(gh release create "$new_tag" \
+                "$WORK/out/AK3-Sync-v${new_version}-${artifact_code}.zip" "${ARGS[@]}" 2>&1); then
+            echo "$OUT"
+            if printf '%s' "$OUT" | grep -qiE 'resource not accessible|403'; then
+              echo "::error::The token may not create releases. Check that this file declares permissions: contents: write (a permissions: block overrides the repo setting), and that Settings -> Actions -> General -> Workflow permissions is \"Read and write permissions\"."
+            else
+              echo "::error::Could not create release ${new_tag}. See the message above."
+            fi
+            exit 1
+          fi
+
+          # A release created with GITHUB_TOKEN does not fire `release: published`,
+          # so a published release queues the manifest workflow itself. A draft is
+          # never queued — publishing it in the UI fires the event for real.
+          if [ "$DRAFT" = "true" ]; then
+            {
+              echo "### Draft created"
+              echo "The update manifest is untouched. Publish the draft in the UI and the **Publish** workflow runs on its own."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            if gh workflow run publish.yml --repo "$REPO" -f tag="$new_tag"; then
+              echo "Queued the Publish workflow for ${new_tag}."
+            else
+              echo "::warning::Could not queue the Publish workflow. Publish the manifest by hand: Actions → Publish → Run workflow, tag ${new_tag}."
+            fi
+          fi

@@ -1,0 +1,11 @@
+# Build output - the pack step runs at the repo root and writes out/ there
+out/
+stage/
+
+# Local zips
+*.zip
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/

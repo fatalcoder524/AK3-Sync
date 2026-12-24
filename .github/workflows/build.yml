@@ -1,0 +1,172 @@
+name: Build
+
+# Builds the WebUI in `webui/`, packs it with `module/` into a flashable module
+# zip, and uploads it as an artifact. This workflow NEVER creates
+# a release - publishing is the separate manual Release workflow.
+#
+# versionCode is the commit count, so every commit gets a new and higher code
+# without anything being committed back to the repository.
+#
+# Output: artifact `AK3-Sync-<sha>.zip` - the zip itself, not a zip inside a zip
+#         (kept 90 days; the Release workflow can publish any of them)
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build module zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The pack step derives versionCode from `git rev-list --count HEAD`.
+          # A shallow clone would make that 1, so every build would ship the
+          # same versionCode and root managers would never offer an update.
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Install dependencies
+        working-directory: webui
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check
+        working-directory: webui
+        run: npx tsc --noEmit
+
+      - name: Build
+        working-directory: webui
+        run: npm run build
+
+      - name: Verify single-file output
+        working-directory: webui
+        run: |
+          set -e
+          test -f dist/index.html || { echo "::error::dist/index.html was not produced"; exit 1; }
+          COUNT=$(find dist -type f | wc -l)
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 file in dist/, found $COUNT:"
+            find dist -type f
+            exit 1
+          fi
+          echo "dist/index.html OK ($(du -h dist/index.html | cut -f1), fully inlined)"
+
+      - name: Pack module zip
+        # Everything about the version lives here: versionCode is the commit
+        # count, injected into the copy of module.prop inside the zip. Nothing
+        # is written back to the repository.
+        run: |
+          set -euo pipefail
+
+          # A shallow clone reports 1 commit, which would freeze every build at
+          # the same versionCode and stop root managers offering updates.
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            echo "::error::Shallow clone - 'git rev-list --count' returns 1, so every build would ship the same versionCode. Check out with fetch-depth: 0."
+            exit 1
+          fi
+
+          COMMITS=$(git rev-list --count HEAD)
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+
+          test -f module/module.prop || { echo "::error::module/module.prop is missing"; exit 1; }
+          BASE=$(grep -m1 '^version=' module/module.prop | cut -d= -f2- | tr -d '[:space:]')
+          if [ -z "$BASE" ]; then
+            echo "::error::module/module.prop has no version= line"
+            exit 1
+          fi
+          # module.prop's version= must always be exactly X.Y.Z - digits only,
+          # no v prefix, no -sha or +build suffix. The commit is identified by
+          # versionCode instead, so builds of the same release stay comparable.
+          BASE=${BASE#v}
+          BASE=${BASE%%-*}
+          BASE=${BASE%%+*}
+          # Keep digits from each part, dropping any stray prefix/suffix
+          # (vv3.2.1, 1.4.2-rc1, 12abc) without eating a real digit.
+          trim() { local x="$1"; x=${x#"${x%%[0-9]*}"}; x=${x%%[!0-9]*}; printf '%s' "$x"; }
+          IFS=. read -r MA MI PA _rest <<< "$BASE"
+          MA=$(trim "$MA"); MI=$(trim "$MI"); PA=$(trim "$PA")
+          BASE="${MA:-0}.${MI:-0}.${PA:-0}"
+          if ! printf '%s' "$BASE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Could not read a X.Y.Z version from module/module.prop (got '$BASE')."
+            exit 1
+          fi
+
+          VERSION="$BASE"
+          ZIP="AK3-Sync-${SHORT_SHA}.zip"
+
+          # module/ at the zip root - module.prop and customize.sh must not be nested.
+          rm -rf out
+          mkdir -p out/stage/webroot
+          cp -a module/. out/stage/
+          cp webui/dist/index.html out/stage/webroot/index.html
+
+          # Manager artwork. KernelSU reads webuiIcon relative to the module root
+          # and shows banner.png on the module card.
+          test -f webui/assets/banner/banner-640.png \
+            || { echo "::error::webui/assets/banner/banner-640.png is missing"; exit 1; }
+          test -f webui/assets/icon/icon-192.png \
+            || { echo "::error::webui/assets/icon/icon-192.png is missing"; exit 1; }
+          cp webui/assets/banner/banner-640.png out/stage/banner.png
+          cp webui/assets/icon/icon-192.png   out/stage/icon.png
+
+          # Drop placeholder files that exist only so git can track the empty
+          # directory - module/webroot/.gitkeep must not end up in the zip.
+          find out/stage -name '.*' -type f -print -delete
+          if [ -z "$(find out/stage/webroot -type f -name 'index.html')" ]; then
+            echo "::error::webroot/index.html is missing from the staged module"
+            exit 1
+          fi
+
+          # Inject into the staged copy only; module/module.prop stays untouched.
+          sed -i \
+            -e "s|^version=.*|version=${VERSION}|" \
+            -e "s|^versionCode=.*|versionCode=${COMMITS}|" \
+            out/stage/module.prop
+          grep -qx "version=${VERSION}" out/stage/module.prop \
+            || { echo "::error::could not inject version= into the staged module.prop"; exit 1; }
+          grep -qx "versionCode=${COMMITS}" out/stage/module.prop \
+            || { echo "::error::could not inject versionCode= into the staged module.prop"; exit 1; }
+
+          (cd out/stage && zip -qr -9 "../${ZIP}" . -x '.*')
+
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP}" >> "$GITHUB_ENV"
+          {
+            echo "### Module zip"
+            echo "- \`out/${ZIP}\` - artifact \`AK3-Sync-${SHORT_SHA}\`"
+            echo "- version \`${VERSION}\`, versionCode \`${COMMITS}\` (commit count - identifies this build)"
+            echo "- WebUI: $(du -h webui/dist/index.html | cut -f1), fully inlined"
+            echo "- Publish it: **Actions → Release → Run workflow**, run ID \`${GITHUB_RUN_ID}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          unzip -p "out/${ZIP}" module.prop
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/${{ env.ZIP_NAME }}
+          archive: false
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 90

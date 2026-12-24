@@ -1,0 +1,9 @@
+id=ak3-sync
+name=AK3-Sync
+version=1.0.0
+versionCode=1
+author=fatalcoder524
+description=Sync AnyKernel3 builds straight from GitHub Releases and Actions CI to your boot slot. Browse, cache, download and install AK3 zips, manager APKs and modules from a KernelSU WebUI.
+updateJson=https://raw.githubusercontent.com/fatalcoder524/AK3-Sync/refs/heads/manifest/update.json
+webuiIcon=icon.png
+banner=banner.png
